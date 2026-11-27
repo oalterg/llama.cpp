@@ -80,6 +80,20 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2])) {
         return false;
     }
+    // indexed bias: table [bins, heads, queries] f32, indices [keys, queries] i32, queries of all sequences flattened
+    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        // the bias variants are compiled for head sizes 64 and 128 only
+        if (Q->ne[0] != 64 && Q->ne[0] != 128) {
+            return false;
+        }
+        const ggml_tensor * table = dst->src[6];
+        const ggml_tensor * idx   = dst->src[7];
+        if (!mask || !table || !idx || table->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32 ||
+            !ggml_is_contiguous(table) || table->ne[1] != Q->ne[2] || table->ne[2] < Q->ne[1] * Q->ne[3] ||
+            idx->nb[0] != sizeof(int32_t) || idx->ne[0] < K->ne[1] || idx->nb[1] % sizeof(int32_t) != 0) {
+            return false;
+        }
+    }
     if (Q->nb[0] != sizeof(float)) {
         return false;
     }
@@ -196,12 +210,17 @@ struct fa_dpas_params {
     int64_t        nb11, nb12, nb13;
     int64_t        nb21, nb22, nb23;
     int64_t        nb31, nb33;
+    const float *   bias_table;  // indexed bias [bins, heads, queries], or null
+    const int32_t * bias_idx;    // its bins [keys, queries]
+    int             bias_bins;
+    int64_t         bias_stride; // int32 elements between the index rows of consecutive queries
 };
 
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
 // raw K blocks, online softmax, O^T += V^T P^T by f16 DPAS. ST: stage K/V tiles in SLM (1: 16-byte, 2: dword loads).
 // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
-template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8>
+// BIAS: the op has an indexed bias; compiled only for the head sizes that take one (64 and 128, as in the tile kernel)
+template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool BIAS>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
@@ -437,7 +456,16 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                     const int c = c0 + r / G;
                                     if (r < R) {
                                         const bool  ok = jv && c < p.ne01;
-                                        const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        float       mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        if constexpr (BIAS) {
+                                            if (ok) {
+                                                const int64_t query = (int64_t) seq * p.ne01 + c;
+                                                const int     bin   = p.bias_idx[query * p.bias_stride + j];
+                                                if ((uint32_t) bin < (uint32_t) p.bias_bins) {
+                                                    mv += p.bias_table[(query * p.ne02 + kvh * G + r % G) * p.bias_bins + bin];
+                                                }
+                                            }
+                                        }
                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
                                     }
                                 }
@@ -604,6 +632,11 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.nb23 = V->nb[3];
     p.nb31 = mask ? mask->nb[1] : 0;
     p.nb33 = mask ? mask->nb[3] : 0;
+    const bool bias = ggml_flash_attn_ext_bias_is_indexed(dst);
+    p.bias_table  = bias ? (const float *) dst->src[6]->data : nullptr;
+    p.bias_idx    = bias ? (const int32_t *) dst->src[7]->data : nullptr;
+    p.bias_bins   = bias ? (int) dst->src[6]->ne[0] : 0;
+    p.bias_stride = bias ? (int64_t) (dst->src[7]->nb[1] / sizeof(int32_t)) : 0;
 
     // split the keys so that all work-groups run in one wave
     // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32. Xe2 core = 8 EUs, nsm = EUs / 16.
@@ -626,10 +659,21 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     dpct::queue_ptr stream = ctx.stream();
     // the large register file pays off for 32-row launches from about 4K keys
-    if (NR16 == 2 && ne11 >= 4096) {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
-    } else {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
+    if constexpr (D == 64 || D == 128) {
+        if (bias) {
+            if (NR16 == 2 && ne11 >= 4096) {
+                fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, true>(p, nkvh, ne03, stream);
+            } else {
+                fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, true>(p, nkvh, ne03, stream);
+            }
+        }
+    }
+    if (!bias) {
+        if (NR16 == 2 && ne11 >= 4096) {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, false>(p, nkvh, ne03, stream);
+        } else {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, false>(p, nkvh, ne03, stream);
+        }
     }
 
     if (nsplit > 1) {
@@ -641,7 +685,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
             cgh.parallel_for(
                 sycl::nd_range<3>(sycl::range<3>(Q->ne[3], Q->ne[2], (size_t) ne01 * D), sycl::range<3>(1, 1, D)),
                 [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
-                    flash_attn_combine_results<D>(parts_p, meta_p, dst_p, nsplit,
+                    flash_attn_combine_results<D>(parts_p, meta_p, dst_p, nsplit, nullptr,
                                                   lm.get_multi_ptr<sycl::access::decorated::no>().get());
                 });
         });

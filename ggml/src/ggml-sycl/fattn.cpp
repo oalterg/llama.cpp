@@ -153,10 +153,13 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE.
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f;
 
+    // A compact indexed bias (ggml_flash_attn_ext_set_bias) is read by the tile, DPAS and MKL kernels.
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
     // calling _supported() on every decode FA call.
-    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
+    if (!bias_indexed && Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
         && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
@@ -183,7 +186,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
-    if (g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
+    // It also takes an indexed bias (with or without sinks): the tile kernel's bias path cannot use its
+    // GQA layout, and the MKL softmax applies the bias as the tile kernel does. Sinks alone keep their path.
+    if (g_ggml_sycl_enable_mkl_fa == 1 && mask && (!sinks || bias_indexed) && (!bias_indexed || mask->ne[2] == 1) &&
+        gqa_ratio >= 2 &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
         max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -254,6 +260,17 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    // An indexed bias at decode sizes takes the DPAS kernel, which keeps the GQA grouping and reads q4_0 / q8_0 K/V
+    // directly. Otherwise the tile kernel applies it in its ncols2 == 1 variants for head sizes 64 and 128
+    // (64 has no logit-softcap variant). Other shapes are declined (supports_op), so the op runs elsewhere.
+    if (bias_indexed) {
+        if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
+            return BEST_FATTN_KERNEL_DPAS;
+        }
+        return (Q->ne[0] == 128 || (Q->ne[0] == 64 && logit_softcap == 0.0f)) ? BEST_FATTN_KERNEL_TILE
+                                                                               : BEST_FATTN_KERNEL_NONE;
+    }
+
     // q4_0 / q8_0 K/V decode and small batches on Xe2: read the cache directly, no F16 copy of K and V
     if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
@@ -267,7 +284,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
     // additive -- taken only when statically supported, otherwise falls through to VEC/TILE below.
-    if (!ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+    if (!bias_indexed && !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 
