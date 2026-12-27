@@ -41,7 +41,13 @@ static bool fattn_dpas_f16_decode_ok(const ggml_tensor * Q, const ggml_tensor * 
         return false;
     }
     const int64_t G      = Q->ne[2] / K->ne[2];
-    const int64_t min_kv = G % 4 != 0 ? 1024 : G % 16 == 0 ? 8192 : 16384;
+    // e2e only: GGML_SYCL_FA_DPAS_F16_MIN_KEYS replaces the crossover, GGML_SYCL_FA_DPAS_F16_ROWS=0 declines row lists
+    static const int env_min  = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_MIN_KEYS", -1);
+    static const int env_rows = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_ROWS", 1);
+    if (kv_rows && !env_rows) {
+        return false;
+    }
+    const int64_t min_kv = env_min >= 0 ? env_min : G % 4 != 0 ? 1024 : G % 16 == 0 ? 8192 : 16384;
     return G >= 4 && n_kv >= min_kv && K->ne[2] * Q->ne[3] * ((G + 15) / 16) >= 2;
 }
 #endif // GGML_SYCL_FA_DPAS_BUILD
@@ -1174,7 +1180,13 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     }
     if (Q8 && D == 128 && aligned4) {
         if (rows16) {
-            fattn_dpas_case<128, 1, 16, 1, 2, Q8, false, true>(ctx, dst);
+            // e2e only: GGML_SYCL_FA_DPAS_PIPE=0 runs the kernel from before #34832
+            static const int env_pipe = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_PIPE", 1);
+            if (env_pipe) {
+                fattn_dpas_case<128, 1, 16, 1, 2, Q8, false, true>(ctx, dst);
+            } else {
+                fattn_dpas_case<128, 1, 16, 1, 2, Q8, false, false>(ctx, dst);
+            }
         } else {
             fattn_dpas_case<128, 2, 8, 2, 2, Q8>(ctx, dst);
         }
