@@ -91,6 +91,7 @@
 #include "ggml-sycl/opt-step.hpp"
 #include "ggml-sycl/solve_tri.hpp"
 #include "ggml-sycl/gated_delta_net.hpp"
+#include "ggml-sycl/moe-weighted-reduction.hpp"
 #include "ggml-sycl/pool.hpp"
 #include "ggml-sycl/xmx-compat.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
@@ -7883,6 +7884,20 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
                                               ggml_backend_graph_optimize_params * params) {
     GGML_UNUSED(backend);
+    // the fused MoE weighted reduction reads its inputs at the last add, they must stay allocated until then
+    for (int i = 0; g_ggml_sycl_enable_fusion && i < cgraph->n_nodes; ++i) {
+        ggml_sycl_moe_weighted_reduction_match match;
+        if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_sycl_match_moe_weighted_reduction(cgraph, i, match)) {
+            continue;
+        }
+        for (const ggml_tensor * t : { match.experts, match.weights, match.expert_scale }) {
+            if (t != nullptr) {
+                ggml_tensor * keep = const_cast<ggml_tensor *>(t->view_src ? t->view_src : t);
+                params->add_alloc_dep(params->user_data, keep, match.dst);
+            }
+        }
+        i += match.node_count - 1;
+    }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_sycl_conv_window_match match;
         if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {

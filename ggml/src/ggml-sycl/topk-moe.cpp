@@ -7,6 +7,7 @@
 #include "ggml-backend-impl.h"
 #include "topk-moe.hpp"
 #include "inkling2.hpp"
+#include "moe-weighted-reduction.hpp"
 
 // SYCL port of ggml-cuda/topk-moe.cu. The kernel is a translation of the CUDA no-PDL path of
 // topk_moe_cuda, routing bias included; the fusion-detection helpers below are ported near-verbatim
@@ -623,6 +624,10 @@ int ggml_sycl_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i)
     }
 
     if (int n = ggml_sycl_try_fuse_inkling2(ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_sycl_try_fuse_moe_weighted_reduction(ctx, cgraph, i)) {
         return n;
     }
 
