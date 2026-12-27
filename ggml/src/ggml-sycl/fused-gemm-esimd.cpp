@@ -927,15 +927,16 @@ template <int MR> struct grouped_gemm_esimd_a<block_mxfp4, MR> : grouped_gemm_es
 };
 
 // [qs 32][d 4] per 64 values, two k steps of two 16-value sub-blocks with a UE4M3 scale byte each; byte j of a
-// sub-block holds its value j (low nibble) and j + 8 (high nibble) as kvalues_mxfp4 indices
+// sub-block holds its value j (low nibble) and j + 8 (high nibble) as kvalues_mxfp4 indices. Decoded in half: a
+// code (at most 2 significant bits) times a scale (4 significant bits) is exact in half, as in the iq4_nl decode.
 template <int MR> struct grouped_gemm_esimd_a<block_nvfp4, MR> : grouped_gemm_esimd::format<block_nvfp4> {
     static constexpr int qk        = QK_NVFP4;
     static constexpr int slm_bytes = 256 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::pair_table_to_slm<int16_t>(kvalues_mxfp4); }
+    static ESIMD_INLINE void init_slm() { grouped_gemm_esimd::pair_table_to_slm<sycl::half>(kvalues_mxfp4); }
     struct raw {
         grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
-        grouped_gemm_esimd::simd<float, MR>        d0;
-        grouped_gemm_esimd::simd<float, MR>        d1;
+        grouped_gemm_esimd::simd<sycl::half, MR>   d0;
+        grouped_gemm_esimd::simd<sycl::half, MR>   d1;
     };
     struct sb_t {
         grouped_gemm_esimd::simd<uint32_t, MR> d;
@@ -955,15 +956,18 @@ template <int MR> struct grouped_gemm_esimd_a<block_nvfp4, MR> : grouped_gemm_es
         simd<uint32_t, RC * 4>  q   = r.q.template select<RC * 4, 1>(g * RC * 4);
         simd<uint32_t, RC * 16> off = q.template bit_cast_view<uint8_t>();
         simd<uint32_t, RC * 16> pr  = slm_gather<uint32_t, RC * 16>(off * 4);
-        auto                    pm  = pr.template bit_cast_view<int16_t, RC, 32>(); // [row][byte][low, high]
-        simd<float, RC * GROUPED_GEMM_QK> f;
-        auto                              fm = f.template bit_cast_view<float, 2 * RC, 16>();
+        auto                    pm  = pr.template bit_cast_view<sycl::half, RC, 32>(); // [row][byte][low, high]
+        a_halves                v;
+        auto                    vm  = v.template bit_cast_view<sycl::half, 2 * RC, 16>(); // [k half, row][16 k]
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            fm.template select<RC, 1, 8, 1>(h * RC, 0) = pm.template select<RC, 1, 8, 2>(0, 16 * h);
-            fm.template select<RC, 1, 8, 1>(h * RC, 8) = pm.template select<RC, 1, 8, 2>(0, 16 * h + 1);
+            vm.template select<RC, 1, 8, 1>(h * RC, 0) = pm.template select<RC, 1, 8, 2>(0, 16 * h);
+            vm.template select<RC, 1, 8, 1>(h * RC, 8) = pm.template select<RC, 1, 8, 2>(0, 16 * h + 1);
         }
-        return codes_dm(f, r.d0.template select<RC, 1>(g * RC), 0.0f, r.d1.template select<RC, 1>(g * RC), 0.0f);
+        simd<sycl::half, RC> d0 = r.d0.template select<RC, 1>(g * RC), d1 = r.d1.template select<RC, 1>(g * RC);
+        v.template select<RC * 16, 1>(0) *= d0.template replicate_vs_w_hs<RC, 1, 16, 0>(0);
+        v.template select<RC * 16, 1>(RC * 16) *= d1.template replicate_vs_w_hs<RC, 1, 16, 0>(0);
+        return v;
     }
 };
 
