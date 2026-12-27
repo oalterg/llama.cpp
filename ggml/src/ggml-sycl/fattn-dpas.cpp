@@ -51,7 +51,8 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     GGML_UNUSED(dst);
     return false;
 #else
-    if (!g_ggml_sycl_fa_dpas || ggml_flash_attn_ext_has_bias(dst) || !fattn_dpas_support_arch(ggml_sycl_info().devices[device].hw_info.arch)) {
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    if (!g_ggml_sycl_fa_dpas || (ggml_flash_attn_ext_has_bias(dst) && !bias_indexed) || !fattn_dpas_support_arch(ggml_sycl_info().devices[device].hw_info.arch)) {
         return false;
     }
 
@@ -71,6 +72,10 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
+        return false;
+    }
+    // the bias variants are compiled for q4_0 / q8_0 K/V at the head sizes of the tile kernel's
+    if (bias_indexed && (!quant_kv || kv_rows || (K->ne[0] != 64 && K->ne[0] != 128))) {
         return false;
     }
     if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1 || n_kv < 1) {
@@ -230,6 +235,7 @@ struct fa_dpas_params {
     int64_t        nb11, nb12, nb13;
     int64_t        nb21, nb22, nb23;
     int64_t        nb31, nb33;
+    fattn_bias_indexed bias; // indexed bias, or null
 };
 
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
@@ -240,7 +246,8 @@ struct fa_dpas_params {
 // KR: K/V rows are read through p.kv_rows; a separate variant so that the kernels without it are unchanged.
 // PIPE (ST 2, 16 rows): load each tile into registers one phase early, so the V loads overlap Q.K and the K loads overlap P.V.
 // PIPE P.V takes whole V blocks: the sub-groups of one block split its key groups and add their O at the end.
-template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool F16, bool KR, bool PIPE>
+// BIAS: the op has an indexed bias
+template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool F16, bool KR, bool PIPE, bool BIAS>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
@@ -595,7 +602,12 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                     const int c = c0 + r / G;
                                     if (r < R) {
                                         const bool  ok = jv && c < p.ne01;
-                                        const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        float       mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        if constexpr (BIAS) {
+                                            if (ok) {
+                                                mv = p.bias.for_head((int64_t) seq * p.ne01, kvh * G + r % G).add(mv, c, j);
+                                            }
+                                        }
                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
                                     }
                                 }
@@ -981,6 +993,12 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.nb23 = kv_rows ? 0 : V->nb[3];
     p.nb31 = mask ? mask->nb[1] : 0;
     p.nb33 = mask ? mask->nb[3] : 0;
+    p.bias = {};
+    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        const ggml_tensor * table = dst->src[6];
+        const ggml_tensor * idxs  = dst->src[7];
+        p.bias = { (const float *) table->data, (const int32_t *) idxs->data, table->ne[0], idxs->ne[0], table->ne[0] * table->ne[1] };
+    }
 
     // split the keys so that all work-groups run in one wave
     // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32; the 256-register file of PIPE fits 2.
@@ -1008,10 +1026,16 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     auto launch = [&](auto lg) {
         constexpr bool LG = decltype(lg)::value;
         if (kv_rows) {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, true, PIPE>(p, nkvh, ne03, stream);
-        } else {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, false, PIPE>(p, nkvh, ne03, stream);
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, true, PIPE, false>(p, nkvh, ne03, stream);
+            return;
         }
+        if constexpr (!F16 && (D == 64 || D == 128)) {
+            if (p.bias.bias) {
+                fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, false, PIPE, true>(p, nkvh, ne03, stream);
+                return;
+            }
+        }
+        fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, false, PIPE, false>(p, nkvh, ne03, stream);
     };
     if constexpr (DEC) {
         static_assert(D == 128 && F16 && KG == 1 && !PIPE, "unsupported decode layout");

@@ -197,7 +197,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
-    if (g_ggml_sycl_enable_mkl_fa == 1 && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
+    // It also takes an indexed bias, with or without sinks: the tile kernel's bias path cannot use its GQA layout.
+    if (g_ggml_sycl_enable_mkl_fa == 1 && mask && (bias_indexed ? mask->ne[2] == 1 : !sinks) && gqa_ratio >= 2 &&
         kv_rows_gather_ok &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && n_kv >= 1024 &&
@@ -285,7 +286,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_DPAS;
     }
 
-    // only the tile kernel implements the indexed bias
+    // of the kernels below only the tile kernel implements the indexed bias
     if (bias_indexed) {
         return BEST_FATTN_KERNEL_TILE;
     }
